@@ -108,7 +108,20 @@ async function showApps() {
 
 	const container = $("apps");
 	container.textContent = "";
-	(result.body.apps || []).forEach((app) => {
+	const apps = result.body.apps || [];
+	const grouped = apps.some(app => app.group);
+	const sorted = grouped ? [...apps].sort((a, b) =>
+		(a.group || "").localeCompare(b.group || "") || a.title.localeCompare(b.title)) : apps;
+	let currentGroup = null;
+	sorted.forEach((app) => {
+		const group = app.group || "";
+		if (grouped && group !== currentGroup) {
+			const heading = document.createElement("h3");
+			heading.className = "app-group-heading";
+			heading.textContent = group || "Weitere Programme";
+			container.appendChild(heading);
+			currentGroup = group;
+		}
 		const tile = document.createElement("button");
 		tile.className = "app";
 		tile.title = app.title;

@@ -20,6 +20,7 @@ import hashlib
 import http.cookies
 import json
 import os
+import re
 import secrets
 import socket
 import struct
@@ -57,10 +58,38 @@ def broker(request: str, extra: str = "") -> str:
 
 
 def broker_auth(user: str, password: str) -> bool:
+    # The broker protocol is line-delimited; never truncate credentials or
+    # interpret input as another admin command. Use the actual NSS login.
+    if not re.fullmatch(r"[a-zA-Z0-9_.@\\-]{1,63}", user) or user.startswith("-"):
+        return False
+    if not password or any(c in password for c in "\r\n\0"):
+        return False
+    if len(password.encode()) > 3800:
+        return False
     try:
-        return broker("AUTH %s" % user, password + "\n").startswith("OK")
+        return broker("AUTHWEB %s" % user, password + "\n") == "OK\n"
     except OSError:
         return False
+
+
+def broker_allowed(user, app=None):
+    if not user:
+        return False
+    if app is not None and not re.fullmatch(r"[a-zA-Z0-9_.-]{1,127}", app):
+        return False
+    try:
+        request = "WEBACCESS %s" % user if app is None else "WEBAPP %s %s" % (user, app)
+        return broker(request) == "OK\n"
+    except OSError:
+        return False
+
+
+def broker_apps(user):
+    try:
+        lines = broker("WEBAPPS %s" % user).splitlines()
+        return set(lines[1:]) if lines and lines[0] == "OK" else None
+    except OSError:
+        return None
 
 
 def broker_logoff(user: str, app: str) -> None:
@@ -462,7 +491,8 @@ class Handler(BaseHTTPRequestHandler):
     def user(self):
         cookie = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
         token = cookie["wrw"].value if "wrw" in cookie else None
-        return session_user(token)
+        user = session_user(token)
+        return user if broker_allowed(user) else None
 
     def send_json(self, obj, code=200, headers=None):
         body = json.dumps(obj).encode()
@@ -485,6 +515,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "private, no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -498,21 +529,29 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/favicon.ico":
             return self.send_file(os.path.join(STATIC, "app-default.svg"),
                                   "image/svg+xml")
+        if path == "/api/policy-version":
+            return self.send_json({"version": 1})
         if path == "/api/me":
             user = self.user()
             return self.send_json({"user": user} if user else {"user": None})
         if path == "/api/apps":
-            if not self.user():
-                return self.send_json({"error": "nicht angemeldet"}, 401)
+            user = self.user()
+            allowed = broker_apps(user) if user else None
+            if allowed is None:
+                return self.send_json({"error": "nicht angemeldet oder nicht berechtigt"}, 401)
             workspace, apps = load_apps()
             return self.send_json({
                 "workspace": workspace.get("name", "Work Resources"),
-                "apps": [{"name": a["name"], "title": a["title"]} for a in apps],
+                "apps": [{"name": a["name"], "title": a["title"], "group": a.get("group", "")}
+                         for a in apps if a["name"] in allowed],
             })
         if path.startswith("/api/icon/"):
-            if not self.user():
+            user = self.user()
+            if not user:
                 return self.send_error(401)
             app = find_app(path[len("/api/icon/"):])
+            if not app or not broker_allowed(user, app["name"]):
+                return self.send_error(404)
             icon = icon_file(app) if app else None
             if not icon:
                 return self.send_file(os.path.join(STATIC, "app-default.svg"),
@@ -535,23 +574,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
-        length = int(self.headers.get("Content-Length") or 0)
         try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= length <= 16384:
+                raise ValueError
             data = json.loads(self.rfile.read(length) or b"{}")
-        except ValueError:
+            if not isinstance(data, dict):
+                raise ValueError
+        except (ValueError, UnicodeError):
             return self.send_json({"error": "ungültige Anfrage"}, 400)
 
         if path == "/api/login":
             user = str(data.get("user", "")).strip()
             password = str(data.get("password", ""))
-            # Domaenenschreibweisen wie bei mstsc zulassen
-            if "\\" in user:
-                user = user.split("\\")[-1]
             if not user or not password:
                 return self.send_json({"error": "Benutzername und Kennwort angeben"}, 400)
             if not broker_auth(user, password):
                 self.log("Anmeldung von '%s' abgelehnt (%s)" % (user, self.client_address[0]))
-                return self.send_json({"error": "Benutzername oder Kennwort ist falsch"}, 401)
+                return self.send_json({"error": "Anmeldung fehlgeschlagen oder Zugriff nicht erlaubt"}, 401)
             token = session_new(user)
             self.log("Anmeldung von '%s' (%s)" % (user, self.client_address[0]))
             return self.send_json({"user": user}, 200, {
@@ -593,8 +633,10 @@ class Handler(BaseHTTPRequestHandler):
         key = self.headers.get("Sec-WebSocket-Key")
         if not user or not key:
             return self.send_error(401)
-        if not find_app(app):
+        published = find_app(app)
+        if not published or not broker_allowed(user, published["name"]):
             return self.send_error(404)
+        app = published["name"]
 
         accept = base64.b64encode(
             hashlib.sha1((key + WS_MAGIC).encode()).digest()).decode()
