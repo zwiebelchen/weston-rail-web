@@ -87,7 +87,7 @@ apps.example.org {
 }
 ```
 
-Voraussetzungen: Python 3, ein laufender `weston-rail-broker` mit `AUTH`
+Voraussetzungen: Python 3, ein laufender `weston-rail-broker` mit `AUTHWEB`, `WEBACCESS`, `WEBAPPS` und `WEBAPP`
 und `CONNECT` – und `guacd`.
 
 ### guacd gibt es in Debian 13 nicht mehr
@@ -221,10 +221,12 @@ unverändert.
 
 ## Wie es zusammenspielt
 
-- **Anmeldung**: Der Dienst fragt den Broker (`AUTH`), der prüft per PAM –
-  also dieselben Konten wie bei mstsc, inklusive Active Directory.
-- **Programme**: aus `/etc/weston-rail/apps.conf`, derselben Allowlist.
-  Symbole kommen aus der `.desktop`-Datei bzw. dem Icon-Theme.
+- **Anmeldung**: Der Dienst fragt den Broker (`AUTHWEB`); dieser prüft PAM und die optionale
+  Web-Zugangsgruppe (NSS, z. B. AD über Winbind/SSSD).
+- **Programme**: aus `/etc/weston-rail/apps.conf`, nach der vom Broker
+  gelieferten Liste der erlaubten Programme gefiltert und nach Anwendungsgruppe
+  gegliedert. Symbole kommen aus der `.desktop`-Datei bzw. dem Icon-Theme;
+  Icon-Aufrufe und WebSocket-Starts werden separat geprüft.
 - **Sitzung**: Der Dienst fordert beim Broker per `CONNECT <user> app=…`
   einen einmaligen lokalen Port an; der Broker startet dafür eine eigene
   Weston-Instanz mit `kiosk-shell` (eine Anwendung bildschirmfüllend) oder
@@ -233,6 +235,24 @@ unverändert.
 
 Browser-Sitzungen und mstsc-Sitzungen laufen getrennt nebeneinander: RAIL
 für mstsc, gewöhnliches RDP für den Browser.
+
+## Access control / Gruppenrechte
+
+Update the broker/session host, workspace feed and this web service together
+before enabling group permissions. Use the same `apps.conf` in all components.
+See the [shared ACL configuration](https://github.com/zwiebelchen/weston-mirror/blob/freerdp3-debian13/README-RAIL.md#gruppenrechte--group-access-policy).
+The portal retains PAM authentication. Optional `[access] web-groups` controls
+portal admission. Application groups and per-app restrictions are evaluated by
+the broker using NSS, so the browser cannot bypass rights by calling a direct
+URL. Access to the list, icons and new launches is rechecked using the current
+rules; an already running session is not forcibly terminated on revocation.
+Use the actual NSS login name, e.g. a short name if configured by Winbind, or
+the domain-qualified name if NSS resolves it. Domain prefixes are no longer
+stripped. Dedicated login throttling is not included; use a trusted HTTPS
+reverse proxy and private network/VPN.
+
+Test the portal routes without a real broker or guacd:
+`python3 tools-test-access.py`.
 
 ## Dateien und Drucken
 
