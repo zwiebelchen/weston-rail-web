@@ -1,0 +1,68 @@
+diff --git a/src/protocols/rdp/gdi.c b/src/protocols/rdp/gdi.c
+index 9c61772..4690be5 100644
+--- a/src/protocols/rdp/gdi.c
++++ b/src/protocols/rdp/gdi.c
+@@ -26,6 +26,7 @@
+ 
+ #include <cairo/cairo.h>
+ #include <freerdp/freerdp.h>
++#include <freerdp/gdi/gdi.h>
+ #include <freerdp/graphics.h>
+ #include <freerdp/primary.h>
+ #include <guacamole/client.h>
+@@ -372,7 +373,41 @@ BOOL guac_rdp_gdi_set_bounds(rdpContext* context, const rdpBounds* bounds) {
+ }
+ 
+ BOOL guac_rdp_gdi_end_paint(rdpContext* context) {
+-    /* IGNORE */
++
++    /* Drawing orders and bitmap updates go directly to the Guacamole surface.
++     * Surface commands (raw, NSCodec, RemoteFX) however are decoded by FreeRDP
++     * into its own framebuffer: copy whatever has changed there */
++    guac_client* client = ((rdp_freerdp_context*) context)->client;
++    guac_rdp_client* rdp_client = (guac_rdp_client*) client->data;
++    rdpGdi* gdi = context->gdi;
++
++    if (gdi == NULL || gdi->primary == NULL || gdi->primary->hdc == NULL
++            || gdi->primary->hdc->hwnd == NULL || gdi->primary_buffer == NULL)
++        return TRUE;
++
++    HGDI_RGN invalid = gdi->primary->hdc->hwnd->invalid;
++    if (invalid == NULL || invalid->null)
++        return TRUE;
++
++    int x = invalid->x < 0 ? 0 : invalid->x;
++    int y = invalid->y < 0 ? 0 : invalid->y;
++    int right = invalid->x + invalid->w;
++    int bottom = invalid->y + invalid->h;
++
++    if (right > gdi->width) right = gdi->width;
++    if (bottom > gdi->height) bottom = gdi->height;
++
++    if (right > x && bottom > y) {
++        cairo_surface_t* surface = cairo_image_surface_create_for_data(
++                gdi->primary_buffer + y * gdi->stride + x * 4,
++                CAIRO_FORMAT_RGB24, right - x, bottom - y, gdi->stride);
++        guac_common_surface_draw(rdp_client->display->default_surface,
++                x, y, surface);
++        cairo_surface_destroy(surface);
++    }
++
++    invalid->null = TRUE;
++    gdi->primary->hdc->hwnd->ninvalid = 0;
+     return TRUE;
+ }
+ 
+@@ -381,6 +416,12 @@ BOOL guac_rdp_gdi_desktop_resize(rdpContext* context) {
+     guac_client* client = ((rdp_freerdp_context*) context)->client;
+     guac_rdp_client* rdp_client = (guac_rdp_client*) client->data;
+ 
++    /* The framebuffer of FreeRDP has to follow, too */
++    if (context->gdi != NULL && !gdi_resize(context->gdi,
++            guac_rdp_get_width(context->instance),
++            guac_rdp_get_height(context->instance)))
++        return FALSE;
++
+     guac_common_surface_resize(rdp_client->display->default_surface,
+             guac_rdp_get_width(context->instance),
+             guac_rdp_get_height(context->instance));

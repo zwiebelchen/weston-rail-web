@@ -101,6 +101,12 @@ systemd-Dienst ein:
 sudo ./tools/install-guacd.sh      # auch einzeln aufrufbar
 ```
 
+**`guacd` wird mit einer Änderung gebaut** (`tools/guacd-surface-commands.patch`):
+1.5.5 zeichnet nur die klassischen RDP-Befehle. Weston schickt das Bild als
+Surface Commands; FreeRDP dekodiert sie in seinen eigenen Bildspeicher, den
+`guacd` nicht beachtet. Ohne die Änderung bleibt der Browser schwarz.
+`install.sh` erneuert einen `guacd`, dem sie fehlt.
+
 **FreeRDP 2 ist Pflicht**, das Skript baut damit guacamole-server 1.5.5.
 Debian 13 hat kein `freerdp2-dev` mehr (nur bis Debian 12); das Skript
 baut FreeRDP 2 dann selbst nach `/opt/freerdp2`, getrennt vom FreeRDP 3
@@ -262,3 +268,12 @@ python3 tools/guac-smoketest.py hostname=127.0.0.1 port=3389 \
 
 MIT (wie weston-mirror). Guacamole-Bestandteile stehen unter Apache-2.0 und
 werden nur benutzt, nicht kopiert.
+
+## Ende eines Programms und Fenstergröße
+
+- Beendet sich das Programm, schließt sich der Tab. Endet es sofort oder mit
+  einem Fehler, zeigt der Browser den Code und die letzten Ausgaben. Das
+  ausführliche Protokoll liegt auf dem Server unter
+  `/run/user/<UID>/weston-rail-web-<Programm>.log`.
+- Die Sitzung behält die Größe, mit der sie gestartet wurde. Ändert sich das
+  Browserfenster, wird das Bild eingepasst.

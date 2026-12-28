@@ -172,17 +172,16 @@ function logLine(text) {
 	log.textContent += text + "\n";
 }
 
+/* Die Sitzung behaelt ihre Groesse (Weston aendert sie im laufenden Betrieb
+ * nicht); aendert sich das Browserfenster, wird das Bild eingepasst. */
 function resize(session) {
 	const element = session.element;
 	const display = session.client.getDisplay();
-	const width = Math.max(640, element.clientWidth);
-	const height = Math.max(480, element.clientHeight);
-	if (session.width === width && session.height === height)
+	if (!display.getWidth() || !element.clientWidth)
 		return;
-	session.width = width;
-	session.height = height;
-	session.client.sendSize(width, height);
-	display.scale(1);
+	const scale = Math.min(element.clientWidth / display.getWidth(),
+			       element.clientHeight / display.getHeight());
+	display.scale(Math.abs(scale - 1) < 0.01 ? 1 : scale);
 }
 
 function startSession(app) {
@@ -213,7 +212,20 @@ function startSession(app) {
 	displayElement.tabIndex = 0;
 	element.appendChild(displayElement);
 
-	const session = { client: client, element: element, width: 0, height: 0 };
+	const session = { client: client, element: element };
+	display.onresize = () => resize(session);
+
+	/* "fail" kommt von weston-rail-web: warum das Programm zu Ende ist */
+	const instruction = tunnel.oninstruction;
+	tunnel.oninstruction = (opcode, parameters) => {
+		if (opcode === "fail") {
+			closeSession(app.name);
+			dialog(app.title + " wurde beendet.", parameters[0], true);
+			$("connect-cancel").textContent = "Schließen";
+		} else {
+			instruction(opcode, parameters);
+		}
+	};
 
 	/* Tab in der Kopfleiste */
 	const tab = document.createElement("div");
@@ -292,7 +304,7 @@ function startSession(app) {
 	const mouse = new Guacamole.Mouse(displayElement);
 	const sendMouse = (mouseState) => {
 		display.showCursor(false);
-		client.sendMouseState(mouseState);
+		client.sendMouseState(mouseState, true);
 	};
 	mouse.onmousedown = mouse.onmouseup = mouse.onmousemove = sendMouse;
 

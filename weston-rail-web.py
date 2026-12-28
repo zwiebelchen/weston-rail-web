@@ -14,6 +14,7 @@ guacamole-common-js (Apache-2.0), siehe static/vendor/.
 
 import argparse
 import base64
+import codecs
 import traceback
 import hashlib
 import http.cookies
@@ -68,6 +69,36 @@ def broker_logoff(user: str, app: str) -> None:
         broker("LOGOFF %s app=%s" % (user, app))
     except OSError:
         pass
+
+
+def program_end(user: str, app: str, started: float):
+    """Warum die Sitzung zu Ende ist: None, wenn das Programm noch laeuft
+    (dann liegt es an der Verbindung), "" bei normalem Ende, sonst eine
+    Meldung samt seinen letzten Ausgaben."""
+    import pwd
+
+    try:
+        path = "/run/user/%d/weston-rail-web-%s.log" % (pwd.getpwnam(user).pw_uid, app)
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65536))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except (KeyError, OSError):
+        return None
+    start = max((i for i, l in enumerate(lines) if "] autolaunch: /" in l), default=0)
+    lines = lines[start:]
+    end = next((i for i, l in enumerate(lines) if "autolaunch: exited with status " in l), None)
+    if end is None:
+        return None
+    code = lines[end].rsplit(" ", 1)[1]
+    seconds = time.time() - started
+    if code == "0" and seconds > 10:
+        return ""
+    text = "Das Programm hat sich %s (Code %s)." % (
+        "sofort wieder beendet" if seconds <= 10 else "mit einem Fehler beendet", code)
+    name = os.path.basename((find_app(app) or {}).get("command", app).split()[0])
+    said = [l.strip() for l in lines[1:end] if name in l and not l.startswith("[")]
+    return text + (" " + " / ".join(said[-3:])[:400] if said else "")
 
 
 def broker_connect(user: str, app: str) -> int:
@@ -272,9 +303,13 @@ class WebSocket:
 
     def _read(self, n):
         if self.rfile is not None:
-            data = self.rfile.read(n)
-            if not data or len(data) < n:
-                raise ConnectionError
+            # ungepuffert: ein Lesevorgang darf weniger liefern als verlangt
+            data = b""
+            while len(data) < n:
+                d = self.rfile.read(n - len(data))
+                if not d:
+                    raise ConnectionError
+                data += d
             return data
         while len(self.buf) < n:
             d = self.sock.recv(65536)
@@ -362,15 +397,23 @@ class GuacdConnection:
         # Weiterleitung abbricht.
         self.sock.settimeout(None)
 
-    def pump_to(self, ws, log=None, trace=0):
-        """Alles von guacd an den Browser weiterreichen."""
+    def pump_to(self, ws, log=None, trace=0, ended=None):
+        """Alles von guacd an den Browser weiterreichen. ended(): Ist das
+        Programm zu Ende? Dann ist der Abbruch, den guacd als Fehler
+        meldet, keiner."""
         rest = ""
         traced = 0
+        # Umlaute koennen genau auf der Grenze zweier Bloecke liegen
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
         while True:
             d = self.sock.recv(65536)
             if not d:
                 break
-            text = d.decode("utf-8", "replace")
+            text = decoder.decode(d)
+            if not text:
+                continue
+            if ended and "5.error," in text and ended():
+                break
             ws.send(text)
             if not log:
                 continue
@@ -601,6 +644,7 @@ class Handler(BaseHTTPRequestHandler):
                 "width": width, "height": height, "dpi": dpi,
             })
             guacd.handshake(width, height, dpi)
+            started = time.time()
         except Exception as exc:                       # noqa: BLE001
             self.log("Sitzung für '%s' fehlgeschlagen: %s" % (user, exc))
             ws.send("5.error,%d.%s,3.519;" % (len(str(exc)), str(exc)))
@@ -609,12 +653,23 @@ class Handler(BaseHTTPRequestHandler):
                 guacd.close()
             return
 
+        closing = threading.Event()     # der Browser hat den Tab geschlossen
+
         def to_browser():
             try:
-                guacd.pump_to(ws, self.log, CONFIG.trace)
+                guacd.pump_to(ws, self.log, CONFIG.trace, lambda: program_end(user, app, started) is not None)
             except Exception as exc:                   # noqa: BLE001
                 self.log("Richtung guacd->Browser beendet: %r" % (exc,))
             finally:
+                message = None if closing.is_set() else program_end(user, app, started)
+                try:
+                    if message:
+                        self.log("%s: %s" % (app, message))
+                        ws.send("4.fail,%d.%s;" % (len(message), message))
+                    elif message == "":
+                        ws.send("10.disconnect;")
+                except OSError:
+                    pass
                 ws.close()
 
         t = threading.Thread(target=to_browser, daemon=True)
@@ -639,6 +694,7 @@ class Handler(BaseHTTPRequestHandler):
             if CONFIG.verbose:
                 self.log(traceback.format_exc())
         finally:
+            closing.set()
             guacd.close()
             # Tab geschlossen: Sitzung samt Anwendung beenden
             broker_logoff(user, app)

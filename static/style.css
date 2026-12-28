@@ -301,3 +301,6 @@ button.primary:hover, #login-button:hover:not(:disabled) { background: var(--acc
 	text-overflow: ellipsis;
 	white-space: nowrap;
 }
+
+/* sonst ein Rahmen um die ganze Sitzung */
+.session *:focus { outline: none; }

@@ -11,6 +11,7 @@
 # FreeRDP 3 gebaut.
 #
 set -e
+HERE=$(cd "$(dirname "$0")" && pwd)
 
 [ "$(id -u)" = 0 ] || { echo "Bitte als root ausfuehren (sudo)."; exit 1; }
 
@@ -19,7 +20,7 @@ BUILD=${BUILD:-/usr/local/src}
 
 apt-get update
 apt-get install -y --no-install-recommends \
-	build-essential autoconf automake libtool pkgconf curl ca-certificates \
+	build-essential patch autoconf automake libtool pkgconf curl ca-certificates \
 	libcairo2-dev libjpeg62-turbo-dev libpng-dev libossp-uuid-dev ghostscript
 
 # FreeRDP 2 ist Pflicht: mit dem experimentellen FreeRDP-3-Weg von
@@ -31,7 +32,12 @@ apt-get install -y --no-install-recommends \
 FREERDP2_PREFIX=${FREERDP2_PREFIX:-/opt/freerdp2}
 FREERDP2_VERSION=${FREERDP2_VERSION:-2.11.7}
 
-if apt-get install -y --no-install-recommends freerdp2-dev 2>/dev/null; then
+# frueherer Bau dieses Skripts
+export PKG_CONFIG_PATH="$FREERDP2_PREFIX/lib/pkgconfig:$FREERDP2_PREFIX/lib64/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+if [ -e "$FREERDP2_PREFIX/lib/libfreerdp2.so" ] && pkg-config --exists freerdp2; then
+	echo "FreeRDP 2 bereits gebaut: $FREERDP2_PREFIX"
+	export LDFLAGS="-Wl,-rpath,$FREERDP2_PREFIX/lib${LDFLAGS:+ $LDFLAGS}"
+elif apt-get install -y --no-install-recommends freerdp2-dev 2>/dev/null; then
 	echo "FreeRDP 2 aus der Distribution"
 elif pkg-config --exists freerdp2 2>/dev/null; then
 	echo "FreeRDP 2 bereits vorhanden"
@@ -61,7 +67,6 @@ else
 	cmake --install build
 	echo "$FREERDP2_PREFIX/lib" > /etc/ld.so.conf.d/freerdp2.conf
 	ldconfig
-	export PKG_CONFIG_PATH="$FREERDP2_PREFIX/lib/pkgconfig:$FREERDP2_PREFIX/lib64/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 	export LDFLAGS="-Wl,-rpath,$FREERDP2_PREFIX/lib${LDFLAGS:+ $LDFLAGS}"
 	pkg-config --exists freerdp2 || { echo "FreeRDP 2 Bau fehlgeschlagen"; exit 1; }
 	echo "FreeRDP 2 gebaut: $(pkg-config --modversion freerdp2)"
@@ -77,6 +82,12 @@ TARBALL="guacamole-server-$VERSION.tar.gz"
 rm -rf "guacamole-server-$VERSION"
 tar xf "$TARBALL"
 cd "guacamole-server-$VERSION"
+
+# guacd 1.5.5 zeichnet nur die klassischen RDP-Befehle. Weston schickt das
+# Bild als Surface Commands; die dekodiert FreeRDP in seinen eigenen
+# Bildspeicher, den guacd nie ansieht - ohne diese Aenderung bleibt der
+# Browser schwarz.
+[ "$VERSION" != 1.5.5 ] || patch -p1 < "$HERE/guacd-surface-commands.patch"
 
 # CPPFLAGS: configure prueft mit einem eigenen Testprogramm, ob die
 # FreeRDP-Strukturen einen "context" haben (FreeRDP 3), setzt dabei aber
@@ -117,7 +128,9 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now guacd
+systemctl enable guacd
+systemctl restart guacd
+install -D -m 644 "$HERE/guacd-surface-commands.patch" /usr/local/share/weston-rail-web/guacd.patch
 sleep 1
 systemctl --no-pager --lines=5 status guacd || true
 echo

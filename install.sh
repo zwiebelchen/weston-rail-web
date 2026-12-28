@@ -4,8 +4,12 @@ set -e
 [ "$(id -u)" = 0 ] || { echo "Bitte als root ausfuehren (sudo)."; exit 1; }
 apt-get install -y python3
 # guacd ist seit 11/2024 nicht mehr in Debian; bei Bedarf aus den Quellen bauen
-if ! command -v guacd >/dev/null 2>&1; then
-	echo "guacd fehlt - wird gebaut (tools/install-guacd.sh)"
+# Ein guacd ohne tools/guacd-surface-commands.patch zeigt nur ein schwarzes
+# Bild; auch das wird neu gebaut
+patch="$(dirname "$0")/tools/guacd-surface-commands.patch"
+if ! command -v guacd >/dev/null 2>&1 ||
+   ! cmp -s "$patch" /usr/local/share/weston-rail-web/guacd.patch; then
+	echo "guacd fehlt oder ist zu alt - wird gebaut (tools/install-guacd.sh)"
 	sh "$(dirname "$0")/tools/install-guacd.sh"
 fi
 install -d /usr/local/lib/weston-rail-web
