@@ -2,11 +2,12 @@
 """
 weston-rail-web: Browser-Zugang zu den RemoteApps von weston-mirror RAIL.
 
-  Browser ──WebSocket──► weston-rail-web ──TCP 4822──► guacd ──RDP──► weston-rail-broker
+  Browser ──WebSocket──► weston-rail-web ──Socket──► guacd ──RDP──► weston-rail-broker
 
 Anmeldung und Sitzungsstart laufen über die Verwaltungsschnittstelle des
 Brokers (/run/weston-rail-broker.sock, nur root). Der Dienst läuft deshalb
-als root und braucht ausser Python nichts.
+als root und braucht ausser Python nichts. guacd dagegen laeuft je Sitzung
+unter dem Konto des Benutzers und ohne Netzwerkport.
 
 MIT-Lizenz (wie weston-mirror). Die Browser-Seite benutzt
 guacamole-common-js (Apache-2.0), siehe static/vendor/.
@@ -27,6 +28,7 @@ import socket
 import stat
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -34,7 +36,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BROKER_SOCKET = "/run/weston-rail-broker.sock"
 APPS_CONF = "/etc/weston-rail/apps.conf"
-GUACD = ("127.0.0.1", 4822)
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 SESSION_IDLE = 8 * 3600
 
@@ -417,17 +418,74 @@ def guac_encode(*parts):
     return (",".join("%d.%s" % (len(p.encode()), p) for p in parts) + ";").encode()
 
 
+def start_guacd(user):
+    """Eigener guacd fuer eine Sitzung: (Prozess, verbundener Socket).
+
+    guacd liest und schreibt das Laufwerk der Sitzung. Er laeuft deshalb unter
+    dem Konto des Benutzers und kann nur, was dieser selbst darf. Eine
+    Anmeldung kennt guacd nicht: Wer ihn erreicht, bestimmt Ordner und Ziel.
+    Darum kein Port, sondern ein Socket in einem Ordner nur fuer root, der
+    gleich nach dem Verbinden wieder verschwindet.
+    """
+    import pwd
+
+    entry = pwd.getpwnam(user)
+    if entry.pw_uid == 0:
+        raise RuntimeError("guacd wird nicht als root gestartet")
+    process = None
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        with tempfile.TemporaryDirectory(prefix="weston-rail-web-", dir="/run") as folder, \
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            path = os.path.join(folder, "guacd")
+            listener.bind(path)
+            listener.listen(1)
+            process = subprocess.Popen(
+                [CONFIG.guacd, "-f"], pass_fds=[listener.fileno()], cwd="/",
+                user=entry.pw_uid, group=entry.pw_gid,
+                extra_groups=os.getgrouplist(entry.pw_name, entry.pw_gid),
+                start_new_session=True, umask=0o077,
+                env={"GUACD_LISTEN_FD": str(listener.fileno()), "HOME": entry.pw_dir,
+                     "USER": entry.pw_name, "LOGNAME": entry.pw_name,
+                     "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"},
+                # Meldungen schreibt guacd selbst ins Journal (syslog)
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+            client.settimeout(10)
+            client.connect(path)
+        return process, client
+    except BaseException:
+        client.close()
+        stop_guacd(process)
+        raise
+
+
+def stop_guacd(process):
+    if process is None:
+        return
+    process.terminate()                 # beendet auch seine Verbindungen
+    try:
+        process.wait(5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
 class GuacdConnection:
     """Verbindung zu guacd: Handshake fuehren, danach Rahmen durchreichen."""
 
-    def __init__(self, params):
-        self.sock = socket.create_connection(GUACD, 10)
+    def __init__(self, user, params):
+        self.process, self.sock = start_guacd(user)
         self.buf = ""
         self.params = params
 
     def _instruction(self):
         while ";" not in self.buf:
-            d = self.sock.recv(65536)
+            try:
+                d = self.sock.recv(65536)
+            except TimeoutError:
+                raise ConnectionError("guacd antwortet nicht; Web Access neu "
+                                      "installieren (install.sh)") from None
             if not d:
                 raise ConnectionError("guacd hat die Verbindung geschlossen")
             self.buf += d.decode("utf-8", "replace")
@@ -496,10 +554,13 @@ class GuacdConnection:
         self.sock.sendall(text.encode())
 
     def close(self):
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+        # shutdown weckt auch den Thread, der gerade liest
+        for end in (lambda: self.sock.shutdown(socket.SHUT_RDWR), self.sock.close):
+            try:
+                end()
+            except OSError:
+                pass
+        stop_guacd(self.process)
 
 
 # ------------------------------------------------------------------ HTTP
@@ -703,7 +764,7 @@ class Handler(BaseHTTPRequestHandler):
             port = broker_connect(user, app)
             self.log("Sitzung für '%s': %s über 127.0.0.1:%d (Laufwerk: %s)"
                      % (user, app, port, drive or "keins"))
-            guacd = GuacdConnection({
+            guacd = GuacdConnection(user, {
                 "hostname": "127.0.0.1",
                 "port": str(port),
                 "username": user,
@@ -792,6 +853,8 @@ def main():
     parser.add_argument("--port", type=int, default=8081)
     parser.add_argument("--listen", default="127.0.0.1",
                         help="Adresse (Standard 127.0.0.1, also hinter einem Reverse Proxy)")
+    parser.add_argument("--guacd", default="/usr/local/sbin/guacd",
+                        help="Programm guacd (mit tools/guacd-listen-fd.patch)")
     parser.add_argument("--trusted-proxy", action="append", default=[], metavar="ADRESSE",
                         type=lambda a: ipaddress.ip_network(a, strict=False),
                         help="Reverse Proxy auf einem anderen Rechner (Adresse oder Netz, "

@@ -95,18 +95,18 @@ und `CONNECT` – und `guacd`.
 
 Debian hat `guacamole-server` im November 2024 aus dem Archiv entfernt, es
 gibt also kein Paket. `install.sh` baut es deshalb bei Bedarf selbst
-(`tools/install-guacd.sh`), nur mit RDP-Unterstützung, und richtet einen
-systemd-Dienst ein:
+(`tools/install-guacd.sh`), nur mit RDP-Unterstützung, ohne eigenen Dienst:
 
 ```bash
 sudo ./tools/install-guacd.sh      # auch einzeln aufrufbar
 ```
 
-**`guacd` wird mit einer Änderung gebaut** (`tools/guacd-surface-commands.patch`):
+**`guacd` wird mit zwei Änderungen gebaut.** `tools/guacd-listen-fd.patch`: siehe
+„guacd je Sitzung“. `tools/guacd-surface-commands.patch`:
 1.5.5 zeichnet nur die klassischen RDP-Befehle. Weston schickt das Bild als
 Surface Commands; FreeRDP dekodiert sie in seinen eigenen Bildspeicher, den
 `guacd` nicht beachtet. Ohne die Änderung bleibt der Browser schwarz.
-`install.sh` erneuert einen `guacd`, dem sie fehlt.
+`install.sh` erneuert einen `guacd`, dem eine davon fehlt.
 
 **FreeRDP 2 ist Pflicht**, das Skript baut damit guacamole-server 1.5.5.
 Debian 13 hat kein `freerdp2-dev` mehr (nur bis Debian 12); das Skript
@@ -135,7 +135,7 @@ entsprechend.
 ## Aufbau
 
 ```
-Browser ──WebSocket──► weston-rail-web ──TCP 4822──► guacd ──RDP──► weston-rail-broker
+Browser ──WebSocket──► weston-rail-web ──Socket──► guacd ──RDP──► weston-rail-broker
                        (Anmeldung, App-Liste)                        (Session pro User)
 ```
 
@@ -280,8 +280,22 @@ Wie beim RD-Web-Client von Microsoft:
   bei Microsoft. Dafür braucht `guacd` Ghostscript (installiert
   `tools/install-guacd.sh` mit).
 
-`guacd` läuft als root, weil es die Laufwerksordner in den
-Home-Verzeichnissen der Benutzer anlegt; es lauscht nur auf 127.0.0.1.
+### guacd je Sitzung
+
+`weston-rail-web` startet für jede Sitzung einen eigenen `guacd` **unter dem
+Konto des Benutzers**. Laufwerk und Drucker können damit nur, was der Benutzer
+selbst darf. Er hat keinen Netzwerkport, sondern einen Socket, den nur der
+Webdienst erreicht (`GUACD_LISTEN_FD`), und endet mit der Sitzung.
+
+Frühere Fassungen ließen einen gemeinsamen `guacd` als root auf
+`127.0.0.1:4822` laufen. Darüber konnte jeder Benutzer des Servers Dateien als
+root schreiben. **Bitte aktualisieren**; `install.sh` baut `guacd` neu und
+entfernt den alten Dienst. Früher hochgeladene Dateien gehören noch root; bei
+Bedarf je Benutzer: `chown -hR BENUTZER: /home/BENUTZER/Browser-Dateien`.
+
+English: each session gets its own `guacd`, running as the user and without a
+network port. Earlier versions ran a shared root `guacd` on `127.0.0.1:4822`,
+through which any local user could write files as root. Please update.
 
 ## Werkzeuge
 

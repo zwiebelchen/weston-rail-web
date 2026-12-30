@@ -1,8 +1,7 @@
 [Unit]
 Description=weston-mirror RAIL Webclient (RemoteApps im Browser)
-After=network-online.target weston-rail-broker.service guacd.service
+After=network-online.target weston-rail-broker.service
 Wants=network-online.target
-Requires=guacd.service
 
 [Service]
 # hinter einem Reverse Proxy (Caddy/nginx), der TLS macht:

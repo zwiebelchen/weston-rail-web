@@ -1,0 +1,61 @@
+--- a/src/guacd/daemon.c
++++ b/src/guacd/daemon.c
+@@ -294,7 +294,7 @@
+ 
+     /* Server */
+     int socket_fd;
+-    struct addrinfo* addresses;
++    struct addrinfo* addresses = NULL;
+     struct addrinfo* current_address;
+     char bound_address[1024];
+     char bound_port[64];
+@@ -339,6 +339,30 @@
+     /* Log start */
+     guacd_log(GUAC_LOG_INFO, "Guacamole proxy daemon (guacd) version " VERSION " started");
+ 
++    /* Take over a socket opened by the parent process instead of binding a
++     * port, which every local user could connect to */
++    const char* listen_fd = getenv("GUACD_LISTEN_FD");
++    if (listen_fd != NULL) {
++
++        int type = 0;
++        socklen_t type_len = sizeof(type);
++
++        socket_fd = atoi(listen_fd);
++        if (socket_fd <= STDERR_FILENO
++                || getsockopt(socket_fd, SOL_SOCKET, SO_TYPE, &type, &type_len)
++                || type != SOCK_STREAM
++                || fcntl(socket_fd, F_SETFD, FD_CLOEXEC)) {
++            guacd_log(GUAC_LOG_ERROR, "GUACD_LISTEN_FD is not a usable socket.");
++            exit(EXIT_FAILURE);
++        }
++
++        unsetenv("GUACD_LISTEN_FD");
++        strcpy(bound_address, "inherited socket");
++        strcpy(bound_port, "none");
++        goto bound;
++
++    }
++
+     /* Get addresses for binding */
+     if ((retval = getaddrinfo(config->bind_host, config->bind_port,
+                     &hints, &addresses))) {
+@@ -413,6 +437,8 @@
+         exit(EXIT_FAILURE);
+     }
+ 
++bound:
++
+ #ifdef ENABLE_SSL
+     /* Init SSL if enabled */
+     if (config->key_file != NULL || config->cert_file != NULL) {
+@@ -506,7 +532,8 @@
+     guacd_log(GUAC_LOG_INFO, "Listening on host %s, port %s", bound_address, bound_port);
+ 
+     /* Free addresses */
+-    freeaddrinfo(addresses);
++    if (addresses != NULL)
++        freeaddrinfo(addresses);
+ 
+     /* Listen for connections */
+     if (listen(socket_fd, 5) < 0) {

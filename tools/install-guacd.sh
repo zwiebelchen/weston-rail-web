@@ -78,7 +78,8 @@ mkdir -p "$BUILD"
 cd "$BUILD"
 TARBALL="guacamole-server-$VERSION.tar.gz"
 [ -f "$TARBALL" ] || curl -fL -o "$TARBALL" \
-	"https://downloads.apache.org/guacamole/$VERSION/source/guacamole-server-$VERSION.tar.gz"
+	"https://downloads.apache.org/guacamole/$VERSION/source/guacamole-server-$VERSION.tar.gz" || curl -fL -o "$TARBALL" \
+	"https://archive.apache.org/dist/guacamole/$VERSION/source/guacamole-server-$VERSION.tar.gz"
 rm -rf "guacamole-server-$VERSION"
 tar xf "$TARBALL"
 cd "guacamole-server-$VERSION"
@@ -88,6 +89,10 @@ cd "guacamole-server-$VERSION"
 # Bildspeicher, den guacd nie ansieht - ohne diese Aenderung bleibt der
 # Browser schwarz.
 [ "$VERSION" != 1.5.5 ] || patch -p1 < "$HERE/guacd-surface-commands.patch"
+
+# guacd uebernimmt einen schon geoeffneten Socket (GUACD_LISTEN_FD), statt
+# selbst einen Port zu oeffnen, den jeder Benutzer des Servers erreicht.
+patch -p1 < "$HERE/guacd-listen-fd.patch"
 
 # CPPFLAGS: configure prueft mit einem eigenen Testprogramm, ob die
 # FreeRDP-Strukturen einen "context" haben (FreeRDP 3), setzt dabei aber
@@ -111,27 +116,9 @@ grep -q "define FREERDP_HAS_CONTEXT" config.h 2>/dev/null ||
 make install
 ldconfig
 
-cat > /etc/systemd/system/guacd.service <<EOF
-[Unit]
-Description=Guacamole proxy daemon (guacd)
-After=network.target
-
-[Service]
-ExecStart=$PREFIX/sbin/guacd -b 127.0.0.1 -f
-Restart=on-failure
-# root: guacd legt die umgeleiteten Laufwerke in den Home-Verzeichnissen
-# der Benutzer an; lauscht nur auf 127.0.0.1
-User=root
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-systemctl daemon-reload
-systemctl enable guacd
-systemctl restart guacd
-install -D -m 644 "$HERE/guacd-surface-commands.patch" /usr/local/share/weston-rail-web/guacd.patch
-sleep 1
-systemctl --no-pager --lines=5 status guacd || true
+# Kein Dienst: weston-rail-web startet guacd je Sitzung selbst, unter dem
+# Konto des Benutzers
+install -d /usr/local/share/weston-rail-web
+cat "$HERE"/guacd-*.patch > /usr/local/share/weston-rail-web/guacd.patch
 echo
 echo "Fertig: $("$PREFIX"/sbin/guacd -v 2>&1 | head -1)"

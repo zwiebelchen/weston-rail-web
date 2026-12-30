@@ -4,11 +4,11 @@ set -e
 [ "$(id -u)" = 0 ] || { echo "Bitte als root ausfuehren (sudo)."; exit 1; }
 apt-get install -y python3
 # guacd ist seit 11/2024 nicht mehr in Debian; bei Bedarf aus den Quellen bauen
-# Ein guacd ohne tools/guacd-surface-commands.patch zeigt nur ein schwarzes
-# Bild; auch das wird neu gebaut
-patch="$(dirname "$0")/tools/guacd-surface-commands.patch"
+# Ohne guacd-surface-commands.patch bleibt der Browser schwarz, ohne
+# guacd-listen-fd.patch laeuft guacd nicht unter dem Konto des Benutzers;
+# ein guacd ohne diese Aenderungen wird neu gebaut
 if ! command -v guacd >/dev/null 2>&1 ||
-   ! cmp -s "$patch" /usr/local/share/weston-rail-web/guacd.patch; then
+   ! cat "$(dirname "$0")"/tools/guacd-*.patch | cmp -s - /usr/local/share/weston-rail-web/guacd.patch; then
 	echo "guacd fehlt oder ist zu alt - wird gebaut (tools/install-guacd.sh)"
 	sh "$(dirname "$0")/tools/install-guacd.sh"
 fi
@@ -18,4 +18,13 @@ chmod 755 /usr/local/lib/weston-rail-web/weston-rail-web.py
 install -m 644 weston-rail-web.service /usr/local/lib/systemd/system/weston-rail-web.service 2>/dev/null ||
 	install -D -m 644 weston-rail-web.service /usr/local/lib/systemd/system/weston-rail-web.service
 systemctl daemon-reload
+# Fruehere Fassungen liessen einen guacd als root auf 127.0.0.1:4822 laufen,
+# ueber den jeder Benutzer des Servers Dateien als root schreiben konnte.
+# Erst nach daemon-reload: Die alte Unit des Webdienstes hing von ihm ab.
+if grep -qs "legt die umgeleiteten Laufwerke" /etc/systemd/system/guacd.service; then
+	systemctl disable --now guacd || true
+	rm -f /etc/systemd/system/guacd.service
+	systemctl daemon-reload
+	echo "Der gemeinsame Dienst guacd (root) ist entfernt."
+fi
 echo "Fertig. Starten mit: systemctl enable --now weston-rail-web"
