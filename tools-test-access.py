@@ -21,13 +21,16 @@ class AccessTest(unittest.TestCase):
         path = Path(self.temp.name) / "apps.conf"
         path.write_text("[app]\nname=allowed\ncommand=/bin/true\ngroup=office\n"
                         "[app]\nname=secret\ncommand=/bin/false\ngroup=admin\n")
-        portal.CONFIG = types.SimpleNamespace(apps_conf=str(path), insecure_cookie=True, verbose=False)
+        portal.CONFIG = types.SimpleNamespace(apps_conf=str(path), insecure_cookie=True, verbose=False,
+                                              trusted_proxy=[])
         self.revoked = False
         self.requests = []
 
         def broker(request, extra=""):
             self.requests.append((request, extra))
-            if request == "AUTHWEB alice" and extra == "correct\n" and not self.revoked:
+            if request == "AUTHWEB eve":
+                return "ERR too many attempts\n"
+            if request == "AUTHWEB alice" and extra.split("\n")[0] == "correct" and not self.revoked:
                 return "OK\n"
             if not self.revoked and request in ("WEBACCESS alice", "WEBAPP alice allowed"):
                 return "OK\n"
@@ -82,9 +85,27 @@ class AccessTest(unittest.TestCase):
         self.assertEqual(self.request("GET", "/ws?app=allowed", headers={"Sec-WebSocket-Key": "abc"})[0], 401)
 
     def test_newline_rejected_before_broker(self):
-        self.assertFalse(portal.broker_auth("alice\nCONNECT bob", "correct"))
-        self.assertFalse(portal.broker_auth("alice", "correct\n"))
+        self.assertEqual(portal.broker_auth("alice\nCONNECT bob", "correct"), "refused")
+        self.assertEqual(portal.broker_auth("alice", "correct\n"), "refused")
         self.assertEqual(self.requests, [])
+
+    def test_throttled(self):
+        status, body = self.request("POST", "/api/login", {"user": "eve", "password": "x"},
+                                    {"X-Forwarded-For": "1.2.3.4, 192.0.2.7"})
+        self.assertEqual(status, 429)
+        self.assertIn("Fehlversuche", json.loads(body)["error"])
+        self.assertEqual(self.requests, [("AUTHWEB eve", "x\nrhost=192.0.2.7\n")])
+
+    def test_client_address(self):
+        import ipaddress
+        proxy = [ipaddress.ip_network("10.0.0.0/24")]
+        address = portal.client_address
+        self.assertEqual(address("192.0.2.1", "9.9.9.9", proxy), "192.0.2.1")     # erfunden
+        self.assertEqual(address("127.0.0.1", "9.9.9.9, 192.0.2.7", []), "192.0.2.7")
+        self.assertEqual(address("127.0.0.1", "192.0.2.7, 10.0.0.5", proxy), "192.0.2.7")
+        self.assertEqual(address("127.0.0.1", "", []), "")
+        self.assertEqual(address("127.0.0.1", "x\nrhost=1.1.1.1", []), "")
+        self.assertEqual(address("::ffff:192.0.2.1", "", []), "192.0.2.1")
 
 
 if __name__ == "__main__":

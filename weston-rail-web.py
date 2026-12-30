@@ -18,12 +18,15 @@ import codecs
 import traceback
 import hashlib
 import http.cookies
+import ipaddress
 import json
 import os
 import re
 import secrets
 import socket
+import stat
 import struct
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -57,19 +60,47 @@ def broker(request: str, extra: str = "") -> str:
         s.close()
 
 
-def broker_auth(user: str, password: str) -> bool:
+def broker_auth(user: str, password: str, client: str = "") -> str:
+    """"ok", "blocked" (zu viele falsche Kennwoerter) oder "refused"."""
     # The broker protocol is line-delimited; never truncate credentials or
     # interpret input as another admin command. Use the actual NSS login.
     if not re.fullmatch(r"[a-zA-Z0-9_.@\\-]{1,63}", user) or user.startswith("-"):
-        return False
+        return "refused"
     if not password or any(c in password for c in "\r\n\0"):
-        return False
-    if len(password.encode()) > 3800:
-        return False
+        return "refused"
+    if len(password.encode("utf-8", "replace")) > 3800:
+        return "refused"
+    # Aeltere Broker lesen nur die ersten beiden Zeilen.
+    extra = password + "\n" + ("rhost=%s\n" % client if client else "")
     try:
-        return broker("AUTHWEB %s" % user, password + "\n") == "OK\n"
+        answer = broker("AUTHWEB %s" % user, extra)
     except OSError:
-        return False
+        return "refused"
+    if answer == "OK\n":
+        return "ok"
+    return "blocked" if answer.startswith("ERR too many") else "refused"
+
+
+def client_address(peer: str, forwarded: str, proxies) -> str:
+    """Adresse des Clients. X-Forwarded-For kann jeder schicken; es gilt nur
+    von eigenen Proxys, und nur, was der aeusserste davon gesehen hat."""
+    def norm(text):
+        try:
+            a = ipaddress.ip_address(text.strip())
+            return getattr(a, "ipv4_mapped", None) or a
+        except ValueError:
+            return None
+
+    def own(a):
+        return a.is_loopback or any(a.version == n.version and a in n for n in proxies)
+
+    address = norm(peer)
+    hops = [h for h in forwarded.split(",") if h.strip()]
+    while address and own(address) and hops:
+        address = norm(hops.pop())
+    # Der eigene Proxy nennt niemanden: unbekannt, sonst sperrte ein
+    # Ratender alle aus, die ueber denselben Proxy kommen
+    return "" if not address or own(address) else str(address)
 
 
 def broker_allowed(user, app=None):
@@ -255,18 +286,21 @@ def drive_path(user: str) -> str:
     import pwd
 
     try:
-        home = pwd.getpwnam(user).pw_dir
         entry = pwd.getpwnam(user)
     except KeyError:
         return ""
-    path = os.path.join(home, CONFIG.drive_dir)
+    path = os.path.join(entry.pw_dir, CONFIG.drive_dir)
+    # Mit den Rechten des Benutzers anlegen, nie als root: Das Home gehoert
+    # ihm, ein Symlink dort koennte auf jeden Ordner des Servers zeigen.
     try:
-        os.makedirs(path, exist_ok=True)
-        os.chown(path, entry.pw_uid, entry.pw_gid)
-        os.chmod(path, 0o770)
-    except OSError:
+        subprocess.run(["mkdir", "-p", "-m", "770", "--", path], check=True, timeout=20,
+                       user=entry.pw_uid, group=entry.pw_gid, extra_groups=[], cwd="/",
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        st = os.lstat(path)
+    except (OSError, subprocess.SubprocessError):
         return ""
-    return path
+    return path if stat.S_ISDIR(st.st_mode) and st.st_uid == entry.pw_uid else ""
 
 
 def session_new(user):
@@ -589,11 +623,19 @@ class Handler(BaseHTTPRequestHandler):
             password = str(data.get("password", ""))
             if not user or not password:
                 return self.send_json({"error": "Benutzername und Kennwort angeben"}, 400)
-            if not broker_auth(user, password):
-                self.log("Anmeldung von '%s' abgelehnt (%s)" % (user, self.client_address[0]))
+            client = client_address(self.client_address[0],
+                                    ",".join(self.headers.get_all("X-Forwarded-For") or []),
+                                    CONFIG.trusted_proxy)
+            result = broker_auth(user, password, client)
+            if result == "blocked":
+                self.log("Anmeldung von %r gesperrt, zu viele Fehlversuche (%s)" % (user, client or "?"))
+                return self.send_json({"error": "Zu viele Fehlversuche. Versuchen Sie es in "
+                                                "einigen Minuten erneut."}, 429)
+            if result != "ok":
+                self.log("Anmeldung von %r abgelehnt (%s)" % (user, client or "?"))
                 return self.send_json({"error": "Anmeldung fehlgeschlagen oder Zugriff nicht erlaubt"}, 401)
             token = session_new(user)
-            self.log("Anmeldung von '%s' (%s)" % (user, self.client_address[0]))
+            self.log("Anmeldung von '%s' (%s)" % (user, client or "?"))
             return self.send_json({"user": user}, 200, {
                 "Set-Cookie": "wrw=%s; Path=/; HttpOnly; SameSite=Strict%s"
                               % (token, "" if CONFIG.insecure_cookie else "; Secure"),
@@ -750,6 +792,10 @@ def main():
     parser.add_argument("--port", type=int, default=8081)
     parser.add_argument("--listen", default="127.0.0.1",
                         help="Adresse (Standard 127.0.0.1, also hinter einem Reverse Proxy)")
+    parser.add_argument("--trusted-proxy", action="append", default=[], metavar="ADRESSE",
+                        type=lambda a: ipaddress.ip_network(a, strict=False),
+                        help="Reverse Proxy auf einem anderen Rechner (Adresse oder Netz, "
+                             "mehrfach): dessen X-Forwarded-For gilt; dieser Rechner gilt immer")
     parser.add_argument("--apps-conf", default=APPS_CONF)
     parser.add_argument("--shell", default="desktop", choices=("kiosk", "desktop"),
                         help="desktop (Vorgabe): Fensterverwaltung, Maus funktioniert; "

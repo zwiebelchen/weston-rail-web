@@ -58,6 +58,7 @@ Alle Optionen:
 | `--port N` | Port (Vorgabe 8081) |
 | `--insecure-cookie` | Anmelde-Cookie ohne `Secure`-Kennzeichen, nötig ohne HTTPS |
 | `--shell desktop\|kiosk` | Fensterverwaltung (Vorgabe) oder eine Anwendung bildschirmfüllend |
+| `--trusted-proxy ADRESSE` | Reverse Proxy auf einem anderen Rechner (Adresse oder Netz, mehrfach), dessen `X-Forwarded-For` gilt |
 | `--apps-conf DATEI` | andere Allowlist (Vorgabe `/etc/weston-rail/apps.conf`) |
 | `--drive-dir NAME` | Ordner im Home, der als Laufwerk erscheint (Vorgabe `Browser-Dateien`) |
 | `--drive-name NAME`, `--printer-name NAME` | Namen von Laufwerk und Drucker |
@@ -248,8 +249,18 @@ URL. Access to the list, icons and new launches is rechecked using the current
 rules; an already running session is not forcibly terminated on revocation.
 Use the actual NSS login name, e.g. a short name if configured by Winbind, or
 the domain-qualified name if NSS resolves it. Domain prefixes are no longer
-stripped. Dedicated login throttling is not included; use a trusted HTTPS
-reverse proxy and private network/VPN.
+stripped. Always use a trusted HTTPS reverse proxy.
+
+**Bremse gegen Kennwortraten / password guessing:** Der Broker zählt falsche
+Kennwörter je Benutzername und Client-Adresse (5 in 5 Minuten) sowie je Adresse
+(30) und lehnt danach 5 Minuten lang ab. Die Adresse nimmt der Dienst aus
+`X-Forwarded-For`, aber nur von einem Proxy auf demselben Rechner. Steht davor
+noch ein Proxy auf einem anderen Rechner (z. B. Caddy auf der Firewall), dessen
+Adresse mit `--trusted-proxy 10.0.0.1` angeben, sonst zählen alle Besucher als
+eine Adresse. / The broker refuses further attempts for 5 minutes after 5 wrong
+passwords per user name and client address, or 30 per address. Name reverse
+proxies on other hosts with `--trusted-proxy`; otherwise all visitors behind
+them count as one address.
 
 Test the portal routes without a real broker or guacd:
 `python3 tools-test-access.py`.
